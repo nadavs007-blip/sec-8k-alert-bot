@@ -1,0 +1,392 @@
+{
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 2
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -480,
+        320
+      ],
+      "id": "node-schedule",
+      "name": "Schedule Trigger"
+    },
+    {
+      "parameters": {
+        "url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=8-K&owner=exclude&count=40&output=atom",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "MySECbot/1.0 (your-email@example.com)"
+            },
+            {
+              "name": "Accept",
+              "value": "application/atom+xml"
+            },
+            {
+              "name": "Accept-Encoding",
+              "value": "gzip"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -272,
+        320
+      ],
+      "id": "node-fetch-feed",
+      "name": "Fetch SEC Feed"
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "type": "n8n-nodes-base.xml",
+      "typeVersion": 1,
+      "position": [
+        -64,
+        320
+      ],
+      "id": "node-xml",
+      "name": "Parse XML"
+    },
+    {
+      "parameters": {
+        "jsCode": "// CONFIG\nconst CONFIG = {\n  recencyMs:     5 * 60 * 1000,\n  pruneAfterMs: 30 * 60 * 1000,\n  excludeAmendments: true,\n  excludeItems: ['2.02','3.01'],\n};\n\nconst now = Date.now();\nconst since = now - CONFIG.recencyMs;\n\nconst wf = $getWorkflowStaticData('global');\nif (!wf.seen)    wf.seen = {};\nif (!wf.skipped) wf.skipped = [];\n\nfor (const k of Object.keys(wf.seen)) {\n  if (wf.seen[k] < now - CONFIG.pruneAfterMs) delete wf.seen[k];\n}\n\nconst v = x => (x == null ? '' : String(x)).trim();\n\nfunction parseTime(row) {\n  const upd = v(row.updated || row.Updated).replace(/\\n/g, '');\n  if (upd) {\n    const d = new Date(upd);\n    if (!isNaN(d.getTime())) return d.getTime() > now + 10*60*1000 ? now : d.getTime();\n  }\n  const m = v(row.summary || row.Items).match(/Filed:\\s*(\\d{4}-\\d{2}-\\d{2})/i);\n  if (m) return new Date(m[1] + 'T00:00:00Z').getTime();\n  return null;\n}\n\nfunction extractAccession(row) {\n  const items = v(row.summary || row.Items);\n  let m = items.match(/AccNo:\\s*([0-9-]+)/i);\n  if (m) return m[1];\n  const link = extractLink(row);\n  m = link.match(/(\\d{10}-\\d{2}-\\d{6})/);\n  return m ? m[1] : (link || null);\n}\n\nfunction extractLink(row) {\n  if (typeof row.link === 'string') return row.link;\n  if (row.link?.href) return row.link.href;\n  if (Array.isArray(row.link)) {\n    const found = row.link.find(l => l?.href);\n    return found?.href || '';\n  }\n  return '';\n}\n\nfunction buildTxtUrls(link, acc) {\n  const dir = link.replace(/[^/]+$/, '');\n  const dashed   = acc ? `${dir}${acc}.txt` : link.replace(/-index\\.html?$/i, '.txt');\n  const undashed = acc ? `${dir}${acc.replace(/-/g,'')}.txt` : '';\n  return { fullTxtDashed: dashed, fullTxtUndashed: undashed, filingIndexHtml: link };\n}\n\nfunction isAmendment(row) {\n  const hay = (v(row.title?._||row.title||row.company||'')+' '+v(row.summary||row.Items)).toLowerCase();\n  return /\\b8-k\\/a\\b|\\bamend(ed|ment)\\b/.test(hay);\n}\n\nfunction hasExcludedItem(row) {\n  const items = v(row.summary || row.Items);\n  return CONFIG.excludeItems.some(it => new RegExp(`\\\\bItem\\\\s+${it}\\\\b`,'i').test(items));\n}\n\nfunction logSkip(reason, row, acc, filingTs) {\n  if (wf.skipped.length >= 200) wf.skipped.shift();\n  wf.skipped.push({\n    ts:        new Date().toISOString(),\n    company:   v(row.title?._||row.title||''),\n    accession: acc,\n    filingTime: filingTs ? new Date(filingTs).toISOString() : 'unknown',\n    reason\n  });\n}\n\nconst entries = items[0].json?.feed?.entry || [];\nconst perRun  = new Set();\nconst out     = [];\n\nfor (const e of entries) {\n  const row      = e || {};\n  const company  = v(row.title?._||row.title||'');\n  const rawItems = v(row.summary?._||row.summary||'');\n  const link     = extractLink(row);\n  const acc      = extractAccession(row);\n  const filingTs = parseTime(row);\n\n  if (!filingTs || filingTs < since) { logSkip('older_than_5_minutes',row,acc,filingTs); continue; }\n\n  const formType = v(row.category?.term||row['category']?.['@_term']||'');\n  if (formType && !/^8-K$/i.test(formType)) { logSkip('not_8k',row,acc,filingTs); continue; }\n\n  if (CONFIG.excludeAmendments && isAmendment(row)) { logSkip('amendment',row,acc,filingTs); continue; }\n  if (hasExcludedItem(row)) { logSkip('excluded_item',row,acc,filingTs); continue; }\n  if (acc && wf.seen[acc]) { logSkip('duplicate_accession',row,acc,filingTs); continue; }\n  if (acc && perRun.has(acc)) continue;\n  if (acc) perRun.add(acc);\n  if (acc) wf.seen[acc] = now;\n\n  const urls = buildTxtUrls(link, acc);\n  out.push({\n    json: {\n      company:   company.replace(/^\\s*8-K\\s*-\\s*/i,'').replace(/\\s*\\(\\d{10}\\).*$/,'').trim() || 'Unknown',\n      rawItems,\n      accession: acc,\n      filingTime: new Date(filingTs).toISOString(),\n      link,\n      ...urls,\n    }\n  });\n}\n\nreturn out;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        144,
+        320
+      ],
+      "id": "node-filter",
+      "name": "Filter & Deduplicate"
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.fullTxtDashed }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "MySECbot/1.0 (your-email@example.com)"
+            },
+            {
+              "name": "Accept",
+              "value": "text/plain, text/html;q=0.9, */*;q=0.8"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text",
+              "fullResponse": true
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": true,
+              "maxRedirects": 3
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        352,
+        320
+      ],
+      "id": "node-fetch-primary",
+      "name": "Fetch Filing (dashed)"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "check-body",
+              "leftValue": "={{ $json.body && String($json.body).length > 400 ? 'ok' : 'empty' }}",
+              "rightValue": "ok",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        560,
+        320
+      ],
+      "id": "node-check-body",
+      "name": "Got Body?"
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.fullTxtUndashed || $json.filingIndexHtml }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "MySECbot/1.0 (your-email@example.com)"
+            },
+            {
+              "name": "Accept",
+              "value": "text/plain, text/html;q=0.9, */*;q=0.8"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text",
+              "fullResponse": true
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": true,
+              "maxRedirects": 3
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        560,
+        500
+      ],
+      "id": "node-fetch-fallback",
+      "name": "Fetch Filing (fallback)"
+    },
+    {
+      "parameters": {
+        "jsCode": "const KEEP_ITEMS = new Set(['1.01','1.02','1.03','2.01','2.03','3.02','5.02','5.03','5.07','7.01','8.01','9.01']);\n\nfunction asText(v) {\n  if (v == null) return '';\n  if (typeof v === 'string') return v;\n  if (Array.isArray(v)) return v.map(asText).join('\\n');\n  if (typeof v === 'object') {\n    for (const k of ['body','data','text','content']) if (typeof v[k]==='string') return v[k];\n    if (v.response?.body) return asText(v.response.body);\n  }\n  return String(v);\n}\n\nfunction cleanHtml(html) {\n  return String(html)\n    .replace(/<PAGE>/gi,'\\n')\n    .replace(/<\\/?(?:table|tr|td|th|div|p|br|li|ul|ol|span|strong|em|b|i|u|font|sup|sub|center|hr|section|article|header|footer|h[1-6])[^>]*>/gi,'\\n')\n    .replace(/<script[^>]*>[\\s\\S]*?<\\/script>/gi,'')\n    .replace(/<style[^>]*>[\\s\\S]*?<\\/style>/gi,'')\n    .replace(/<[^>]+>/g,' ')\n    .replace(/&#x([0-9a-f]+);/gi,(_,h)=>String.fromCodePoint(parseInt(h,16)))\n    .replace(/&#(\\d+);/g,(_,d)=>String.fromCodePoint(Number(d)))\n    .replace(/&(nbsp|thinsp|ensp|emsp);/gi,' ')\n    .replace(/&amp;/gi,'&').replace(/&lt;/gi,'<').replace(/&gt;/gi,'>')\n    .replace(/[ \\t\\r\\f\\v]+/g,' ').replace(/\\n{3,}/g,'\\n\\n').trim();\n}\n\nfunction stripBoilerplate(s) {\n  return s\n    .replace(/forward[- ]looking statements?[\\s\\S]*?(?=\\nitem\\s+\\d|\\nsignatures|\\nexhibit\\s+index|\\nindex\\s+to)/gi,'[fwd-looking omitted]')\n    .replace(/\\nsignatures?[\\s\\S]*$/i,'')\n    .replace(/\\nindex to exhibits[\\s\\S]*$/i,'')\n    .replace(/\\nexhibits?(?:\\s+and\\s+financial)?[\\s\\S]*$/i,'')\n    .replace(/<SEC-HEADER>[\\s\\S]*?<\\/SEC-HEADER>/gi,'');\n}\n\nfunction extractItemSections(text) {\n  const re = /(?:^|\\n)\\s*item[\\s\\u00A0]+(\\d+(?:\\.\\d+)?)[\\s.:;-]*/gi;\n  const matches = [];\n  let m;\n  while ((m = re.exec(text)) !== null) matches.push({idx:m.index,item:m[1]});\n  if (!matches.length) return {sections:[],items_found:[]};\n  const sections = [];\n  for (let i=0;i<matches.length;i++) {\n    const start=matches[i].idx;\n    const end=i+1<matches.length?matches[i+1].idx:text.length;\n    sections.push({item:matches[i].item,chunk:text.slice(start,end).trim()});\n  }\n  return {sections,items_found:[...new Set(sections.map(s=>s.item))]};\n}\n\nconst out = [];\nfor (const it of $input.all()) {\n  const j   = it.json ?? {};\n\n  // The HTTP node (fullResponse=true) returns: { statusCode, headers, body, ... }\n  // Metadata (company, accession, etc.) was on the item BEFORE the HTTP fetch,\n  // so we retrieve it from the paired upstream item.\n  let meta = {};\n  try {\n    // Try to get metadata from the Filter node output (carried through pairedItem)\n    const filterItem = $('Filter & Deduplicate').item;\n    if (filterItem?.json) meta = filterItem.json;\n  } catch(_) {}\n\n  // body comes from the full response object\n  const raw = asText(j.body ?? j.text ?? j.html ?? j.content ?? j.data ?? j);\n  if (!raw || raw.length < 100) {\n    out.push({json:{error:'empty_body', ...meta}});\n    continue;\n  }\n  const cleaned = cleanHtml(raw);\n  const noBoil  = stripBoilerplate(cleaned);\n  const {sections,items_found} = extractItemSections(noBoil);\n  let core = '';\n  if (sections.length) {\n    core = sections.filter(s=>KEEP_ITEMS.has(s.item)).map(s=>s.chunk).join('\\n\\n').trim();\n  }\n  if (!core) core = noBoil;\n  out.push({json:{\n    ...meta,\n    cleaned:    noBoil.slice(0,20000),\n    clean_core: core.slice(0,12000),\n    items_found\n  }});\n}\nreturn out;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        784,
+        320
+      ],
+      "id": "node-clean",
+      "name": "Clean Filing Text"
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "gpt-4o",
+          "mode": "list",
+          "cachedResultName": "GPT-4O"
+        },
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are a senior SEC 8-K analyst for a fast event-driven trading desk. Your job is to classify whether a filing contains a fresh, concrete, market-moving catalyst that could cause the stock to spike within minutes.\n\nReturn STRICT JSON ONLY. No markdown. No prose. No code fences.\n\nSTANCE LABELS:\n- extremely_bullish: FDA approval/clearance/breakthrough, major government or defense contract with stated $ value, buyout/M&A with premium, survival-saving financing, Nasdaq compliance regained from serious delisting risk, major legal win or settlement with stated value, major AI/biotech/energy/crypto catalyst with new concrete numbers.\n- bullish: strong earnings beat, guidance raise, new named customer/partner/deal with stated terms, licensing agreement, positive clinical trial update, strategic investment, improved liquidity without equity dilution.\n- neutral: routine filings, previously disclosed info, administrative matters, no clear catalyst.\n- bearish: ATM offering, dilution, reverse split, bankruptcy risk, going concern, delisting warning, guidance cut, restatement.\n- unclear: filing body is unreadable, empty, or purely procedural with no discernible content.\n\nSTRICT REJECTION RULES - Reject as neutral or bearish if:\n- The filing says \"as previously disclosed / previously announced / no new material information\" AND adds no new numbers, dates, terms, or counterparties.\n- Routine board/officer appointment or resignation.\n- Earnings date announcement only.\n- Investor presentation with no new data.\n- ATM, PIPE, registered direct, toxic convert, reverse split.\n- Late filing notice, NT filing.\n- Bankruptcy risk, going concern.\n- Delisting warning (unless Nasdaq compliance REGAINED).\n- Routine shareholder vote result (no activist outcome).\n- Vague \"exploring strategic alternatives\" with no concrete deal.\n- No specific dollar amount, contract size, FDA decision, counterparty name, or concrete catalyst.\n\nOUTPUT FORMAT - Return exactly this JSON and nothing else:\n{\n  \"verdict\": \"extremely_bullish|bullish|neutral|bearish|unclear\",\n  \"confidence\": 0,\n  \"is_new_information\": true,\n  \"is_previously_disclosed\": false,\n  \"market_moving_score\": 0,\n  \"main_catalyst\": \"\",\n  \"why_it_matters\": \"\",\n  \"key_details\": [],\n  \"risk_flags\": [],\n  \"telegram_summary\": \"\",\n  \"should_alert\": false\n}\n\nRules:\n- confidence and market_moving_score: 0-100 integers.\n- should_alert: true ONLY when verdict is bullish or extremely_bullish.\n- Keep main_catalyst under 120 chars. Keep why_it_matters under 300 chars.\n- key_details: up to 5 bullet strings (numbers, deal terms, approvals, customer names).\n- risk_flags: up to 3 strings, or empty array if none.\n- telegram_summary: 1-2 sentences max, plain text, no emoji.\n- Do NOT infer bullishness from hype words alone. Focus on concrete facts in the text."
+            },
+            {
+              "content": "=FILING:\n{{ $json.clean_core || $json.cleaned }}"
+            }
+          ]
+        },
+        "jsonOutput": true,
+        "options": {
+          "temperature": 0.1
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.8,
+      "position": [
+        992,
+        320
+      ],
+      "id": "node-openai",
+      "name": "Classify with LLM"
+    },
+    {
+      "parameters": {
+        "jsCode": "const wf = $getWorkflowStaticData('global');\nif (!wf.skipped) wf.skipped = [];\n\nconst keep = [];\nfor (const it of $input.all()) {\n  const j = it.json || {};\n\n  let ai = {};\n  if (j.message?.content && typeof j.message.content === 'object') {\n    ai = j.message.content;\n  } else if (j.verdict) {\n    ai = j;\n  } else if (typeof j.message?.content === 'string') {\n    try { ai = JSON.parse(j.message.content); } catch(_) {}\n  }\n\n  const verdict     = String(ai.verdict || '').toLowerCase().trim();\n  const shouldAlert = ai.should_alert === true;\n  const pass        = (verdict === 'bullish' || verdict === 'extremely_bullish') && shouldAlert;\n\n  if (!pass) {\n    const reason = verdict === 'bearish'  ? 'bearish'\n                 : verdict === 'neutral'  ? 'neutral_or_boring'\n                 : verdict === 'unclear'  ? 'ai_unclear'\n                 : ai.is_previously_disclosed ? 'previously_disclosed'\n                 : 'not_bullish';\n    if (wf.skipped.length >= 200) wf.skipped.shift();\n    wf.skipped.push({\n      ts:        new Date().toISOString(),\n      company:   j.company||'unknown',\n      accession: j.accession||'',\n      reason, verdict,\n      confidence: ai.confidence||0,\n      url: j.fullTxtDashed||j.link||''\n    });\n    continue;\n  }\n\n  keep.push({\n    json: {\n      company:      j.company||'Unknown',\n      accession:    j.accession||'',\n      filingTime:   j.filingTime||'',\n      link:         j.link||'',\n      fullTxtDashed:   j.fullTxtDashed||'',\n      fullTxtUndashed: j.fullTxtUndashed||'',\n      filingIndexHtml: j.filingIndexHtml||'',\n      items_found:  j.items_found||[],\n      verdict,\n      confidence:          ai.confidence||0,\n      market_moving_score: ai.market_moving_score||0,\n      is_new_information:  ai.is_new_information??true,\n      is_previously_disclosed: ai.is_previously_disclosed??false,\n      main_catalyst:  ai.main_catalyst||'',\n      why_it_matters: ai.why_it_matters||'',\n      key_details:    ai.key_details||[],\n      risk_flags:     ai.risk_flags||[],\n      telegram_summary: ai.telegram_summary||''\n    }\n  });\n}\nreturn keep;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        320
+      ],
+      "id": "node-gate",
+      "name": "Gate: Bullish Only"
+    },
+    {
+      "parameters": {
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "text": "={{ \n  (() => {\n    const j = $json;\n    const emoji  = j.verdict === 'extremely_bullish' ? '🚀' : '✅';\n    const label  = j.verdict === 'extremely_bullish' ? 'EXTREMELY BULLISH' : 'BULLISH';\n    const items  = (j.items_found||[]).length ? j.items_found.join(', ') : 'N/A';\n    const keys   = (j.key_details||[]).length\n                   ? j.key_details.map(d => `  • ${d}`).join('\\n')\n                   : '  N/A';\n    const risks  = (j.risk_flags||[]).length\n                   ? j.risk_flags.map(r => `  ⚠️ ${r}`).join('\\n')\n                   : '  None found';\n    const secUrl = j.fullTxtDashed || j.filingIndexHtml || j.link || 'N/A';\n    return [\n      `${emoji} SEC 8-K ALERT`,``,\n      `Verdict: ${label}`,\n      `Confidence: ${j.confidence}/100`,\n      `Market-moving score: ${j.market_moving_score}/100`,``,\n      `Company: ${j.company}`,\n      `Form: 8-K`,\n      `Filed/Updated: ${j.filingTime}`,\n      `Item(s): ${items}`,``,\n      `Main catalyst:`,`${j.main_catalyst}`,``,\n      `Why it matters:`,`${j.why_it_matters}`,``,\n      `Key details:`,keys,``,\n      `Risk flags:`,risks,``,\n      `SEC Link:`,secUrl\n    ].join('\\n');\n  })()\n}}",
+        "additionalFields": {}
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1408,
+        320
+      ],
+      "id": "node-telegram",
+      "name": "Send Telegram Alert",
+      "webhookId": "e1977e70-22a4-4fa3-a186-0371bb46c65f"
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Fetch SEC Feed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch SEC Feed": {
+      "main": [
+        [
+          {
+            "node": "Parse XML",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse XML": {
+      "main": [
+        [
+          {
+            "node": "Filter & Deduplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter & Deduplicate": {
+      "main": [
+        [
+          {
+            "node": "Fetch Filing (dashed)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Filing (dashed)": {
+      "main": [
+        [
+          {
+            "node": "Got Body?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Got Body?": {
+      "main": [
+        [
+          {
+            "node": "Clean Filing Text",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Fetch Filing (fallback)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Filing (fallback)": {
+      "main": [
+        [
+          {
+            "node": "Clean Filing Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clean Filing Text": {
+      "main": [
+        [
+          {
+            "node": "Classify with LLM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify with LLM": {
+      "main": [
+        [
+          {
+            "node": "Gate: Bullish Only",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gate: Bullish Only": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "9ed42ed9dbcaacad262825140d42816950b8f707adc28d652b9069a4338391f9"
+  }
+}

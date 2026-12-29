@@ -1,0 +1,590 @@
+{
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 1
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -1600,
+        300
+      ],
+      "id": "21855a28-5473-4f48-87a2-3d69dff05c58",
+      "name": "Schedule Trigger"
+    },
+    {
+      "parameters": {
+        "url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=8-K&owner=exclude&count=40&output=atom",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "MySECbot/1.0 (your-email@example.com)"
+            },
+            {
+              "name": "Accept",
+              "value": "application/atom+xml"
+            },
+            {
+              "name": "Accept-Encoding",
+              "value": "gzip"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -1380,
+        300
+      ],
+      "id": "5e432df8-c278-4bd4-817e-81be35cb1a93",
+      "name": "Fetch SEC Feed",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "type": "n8n-nodes-base.xml",
+      "typeVersion": 1,
+      "position": [
+        -940,
+        220
+      ],
+      "id": "298f169f-02e0-4541-b100-ec5ed2a79c77",
+      "name": "Parse XML"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Split Atom feed entries into individual items.\n// Guards against single-entry feeds where XML parser returns an object not an array.\nconst entries = items[0].json.feed?.entry || [];\nconst arr = Array.isArray(entries) ? entries : [entries];\nreturn arr.map(e => ({ json: e }));\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -720,
+        220
+      ],
+      "id": "6ccc9123-b23d-489a-af6f-f0b8bafe54ef",
+      "name": "Split Entries"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "f1",
+              "name": "company",
+              "value": "={{ String($json.title?._ ?? $json.title ?? '').trim() }}",
+              "type": "string"
+            },
+            {
+              "id": "f2",
+              "name": "link",
+              "value": "={{ String($json.link?.href ?? $json.link?.[0]?.href ?? ($json.link?.find && $json.link.find(l => l.href)?.href) ?? '').trim() }}",
+              "type": "string"
+            },
+            {
+              "id": "f3",
+              "name": "updated",
+              "value": "={{ String($json.updated?._ ?? $json.updated ?? '').trim() }}",
+              "type": "string"
+            },
+            {
+              "id": "f4",
+              "name": "summary",
+              "value": "={{ String($json.summary?._ ?? $json.summary ?? '').trim() }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -500,
+        220
+      ],
+      "id": "20c427d0-2773-42d9-91f7-f1446f424a6b",
+      "name": "Normalize Fields"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ─── FILTER & DEDUPLICATE ───────────────────────────────────────────────────\n// • Drops amendments, REITs/Trusts, excluded items, and filings older than\n//   recencyMs (8 min — wide enough to survive a workflow restart).\n// • Uses static workflow data for cross-run deduplication.\n// • Builds the three candidate URLs for fetching the full filing text.\n\nconst CONFIG = {\n  recencyMs:          8 * 60 * 1000,   // 8 minutes\n  pruneSeen:         30 * 60 * 1000,   // prune seen-accessions after 30 min\n  excludeAmendments:   true,\n  excludeREITandTrust: true,\n  excludeItems:        ['2.02', '3.01'],\n};\n\nconst now   = new Date();\nconst since = new Date(now.getTime() - CONFIG.recencyMs);\nconst v     = x => (x == null ? '' : String(x)).trim();\n\n// ── Persistent dedup store ──\nconst sd = $getWorkflowStaticData('global');\nif (!sd.seen) sd.seen = {};\nfor (const [k, ts] of Object.entries(sd.seen)) {\n  if (now.getTime() - ts > CONFIG.pruneSeen) delete sd.seen[k];\n}\n\n// ── Helpers ──\nfunction filingDate(row) {\n  const upd = v(row.updated).replace(/\\n/g, '');\n  if (upd) {\n    const d = new Date(upd);\n    // reject dates >10 min in the future (clock skew)\n    if (!isNaN(d)) return (d - now > 10 * 60 * 1000) ? now : d;\n  }\n  const m = v(row.summary).match(/Filed:\\s*(\\d{4}-\\d{2}-\\d{2})/i);\n  if (m) { const d = new Date(m[1] + 'T00:00:00Z'); if (!isNaN(d)) return d; }\n  return null;\n}\n\nfunction accessionFrom(row) {\n  let m = v(row.summary).match(/AccNo:\\s*([0-9-]+)/i);\n  if (m) return m[1];\n  m = v(row.link).match(/(\\d{10}-\\d{2}-\\d{6})/);\n  return m ? m[1] : v(row.link);\n}\n\nfunction isAmendment(row) {\n  return /\\b8-k\\/a\\b|\\b8-ka\\b|\\bamend(ed|ment)\\b/i\n    .test(v(row.company) + ' ' + v(row.summary));\n}\n\nfunction isREITorTrust(row) {\n  return /\\bREIT\\b|\\bTrust\\b/i.test(v(row.company));\n}\n\nfunction hasExcludedItem(row) {\n  return CONFIG.excludeItems.some(it =>\n    new RegExp(`\\\\bItem\\\\s+${it}\\\\b`, 'i').test(v(row.summary)));\n}\n\nfunction buildUrls(link, acc) {\n  const L   = v(link);\n  const dir = L.replace(/[^/]+$/, '');\n  const dashed   = acc ? `${dir}${acc}.txt`                   : L.replace(/-index\\.html?$/i, '.txt');\n  const undashed = acc ? `${dir}${acc.replace(/-/g, '')}.txt` : '';\n  return { urlDashed: dashed, urlUndashed: undashed, urlIndex: L };\n}\n\n// ── Main loop ──\nconst out = [];\nfor (const it of $input.all()) {\n  const row = it.json || {};\n\n  const filed = filingDate(row);\n  if (!filed || filed < since)          continue;\n  if (isAmendment(row))                 continue;\n  if (isREITorTrust(row))               continue;\n  if (hasExcludedItem(row))             continue;\n\n  const acc = accessionFrom(row);\n  if (acc) {\n    if (sd.seen[acc]) continue;\n    sd.seen[acc] = now.getTime();\n  }\n\n  out.push({ json: {\n    company: v(row.company),\n    accession: acc,\n    filed: filed.toISOString(),\n    summary: v(row.summary),\n    ...buildUrls(row.link, acc),\n  }});\n}\n\nreturn out;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -280,
+        220
+      ],
+      "id": "3c3706e1-596a-47d4-9c91-ec7749e5d1e8",
+      "name": "Filter & Deduplicate"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Transparent passthrough — exists solely so downstream Attach-Metadata nodes\n// can recover filing metadata via $('Store Metadata').item.json after the HTTP\n// node replaces $json with the raw response body.\nreturn $input.all().map(it => ({ json: it.json }));\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -60,
+        220
+      ],
+      "id": "4c3ad2c2-07de-4f5f-b610-a9a386f0937a",
+      "name": "Store Metadata"
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.urlDashed }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "MySECbot/1.0 (your-email@example.com)"
+            },
+            {
+              "name": "Accept",
+              "value": "text/plain, text/html;q=0.9, */*;q=0.8"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        160,
+        120
+      ],
+      "id": "255d66ed-27b1-4cc7-8f40-c3e1dc1dacb2",
+      "name": "Fetch Filing (dashed)",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Re-attach filing metadata that the HTTP node wiped from $json.\n// Reads the paired upstream item from Store Metadata.\nconst out = [];\nfor (const it of $input.all()) {\n  let meta = {};\n  try { meta = $('Store Metadata').item.json || {}; } catch(e) {}\n  const body = it.json?.body ?? it.json?.data ?? it.json?.html ??\n               it.json?.text ?? it.json?.content ?? '';\n  out.push({ json: { ...meta, fetchedBody: String(body) } });\n}\nreturn out;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        380,
+        40
+      ],
+      "id": "2d02237d-3450-4f6f-9568-f0e700732d4e",
+      "name": "Attach Metadata (dashed)"
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.urlUndashed || $json.urlIndex }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "MySECbot/1.0 (your-email@example.com)"
+            },
+            {
+              "name": "Accept",
+              "value": "text/plain, text/html;q=0.9, */*;q=0.8"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        160,
+        320
+      ],
+      "id": "c9a81c37-cca0-4d3b-af8f-84f9535f72fd",
+      "name": "Fetch Filing (undashed)",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Re-attach filing metadata after the undashed fallback fetch.\nconst out = [];\nfor (const it of $input.all()) {\n  let meta = {};\n  try { meta = $('Store Metadata').item.json || {}; } catch(e) {}\n  const body = it.json?.body ?? it.json?.data ?? it.json?.html ??\n               it.json?.text ?? it.json?.content ?? '';\n  out.push({ json: { ...meta, fetchedBody: String(body) } });\n}\nreturn out;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        380,
+        320
+      ],
+      "id": "e2381726-315f-4dce-a454-8cc1a0c981f5",
+      "name": "Attach Metadata (undashed)"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Merge both fetch streams into one — both carry full metadata + fetchedBody.\nreturn $input.all().map(it => ({ json: it.json }));\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        600,
+        220
+      ],
+      "id": "4c24b359-c5e9-4e15-a2e4-081fbddf412f",
+      "name": "Merge Fetch Results"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ─── CLEAN & EXTRACT ────────────────────────────────────────────────────────\n// 1. Strip EDGAR SGML submission headers and base64-encoded exhibit blocks.\n// 2. Convert HTML tags → whitespace, decode entities.\n// 3. Strip boilerplate (forward-looking statements, signatures, exhibit index).\n// 4. Extract only the 8-K item sections that are analytically useful.\n// 5. Cap output at 12 000 chars for the AI context window.\n\nconst KEEP_ITEMS = new Set([\n  '1.01','1.02','1.03',\n  '2.01','2.03',\n  '3.02',\n  '5.02','5.03','5.07',\n  '7.01','8.01','9.01',\n]);\n\nfunction stripSgml(s) {\n  // Remove SGML wrapper up to the actual <TEXT> content\n  s = s.replace(/<SEQUENCE>[\\s\\S]*?<TEXT>/gi, '');\n  // Drop base64 / uuencoded exhibit blocks\n  s = s.replace(/begin \\d{3} [^\\n]+[\\s\\S]*?\\nend/gi, '[EXHIBIT OMITTED]');\n  // Drop EDGAR header lines\n  s = s.replace(/^<(TYPE|SEQUENCE|FILENAME|DESCRIPTION|CIK|ACCESSION-NUMBER)[^>]*>.*$/gmi, '');\n  return s;\n}\n\nfunction htmlToText(html) {\n  return String(html)\n    .replace(/<PAGE>/gi, '\\n')\n    .replace(/<\\/?(table|tr|td|div|p|br|li|ul|ol|span|strong|em|b|i|u|font|sup|sub|center|hr)[^>]*>/gi, '\\n')\n    .replace(/<[^>]+>/g, ' ')\n    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))\n    .replace(/&#(\\d+);/g,          (_, d) => String.fromCodePoint(Number(d)))\n    .replace(/&(nbsp|thinsp|ensp|emsp|#160);/gi, ' ')\n    .replace(/&amp;/gi,  '&')\n    .replace(/&lt;/gi,   '<')\n    .replace(/&gt;/gi,   '>')\n    .replace(/[ \\t\\r\\f\\v]+/g, ' ')\n    .replace(/\\n{3,}/g, '\\n\\n')\n    .trim();\n}\n\nfunction stripBoilerplate(s) {\n  return s\n    .replace(/forward[- ]looking statements?[\\s\\S]*?(?=\\nitem|\\nsignatures?|\\nexhibit|\\nindex\\b)/gi, '')\n    .replace(/\\nsignatures?[\\s\\S]*$/i,          '')\n    .replace(/\\nindex\\s+to\\s+exhibits[\\s\\S]*$/i, '')\n    .replace(/\\nexhibits?[\\s\\S]*$/i,             '');\n}\n\nfunction extractItems(text) {\n  // Matches: ITEM 1.01, Item No. 2.03, ITEM\\u00A01.01, Item – 5.02, etc.\n  const re = /(?:^|\\n)\\s*ITEM[\\s\\u00A0\\u2000-\\u200B]*(NO\\.?\\s*)?(\\d+(?:\\.\\d+)?)[\\s.:\\-\\u2013\\u2014]*/gi;\n  const hits = [];\n  let m;\n  while ((m = re.exec(text)) !== null) hits.push({ idx: m.index, item: m[2] });\n  if (!hits.length) return { sections: [], items_found: [] };\n\n  const sections = hits.map((h, i) => ({\n    item:  h.item,\n    chunk: text.slice(h.idx, hits[i + 1]?.idx ?? text.length).trim(),\n  }));\n  return { sections, items_found: [...new Set(sections.map(s => s.item))] };\n}\n\nconst out = [];\nfor (const it of $input.all()) {\n  const j = it.json ?? {};\n\n  const meta = {\n    company:     j.company     || '',\n    accession:   j.accession   || '',\n    urlDashed:   j.urlDashed   || '',\n    urlUndashed: j.urlUndashed || '',\n    urlIndex:    j.urlIndex    || '',\n    summary:     j.summary     || '',\n  };\n\n  const raw = j.fetchedBody || j.body || j.text || j.html || j.content || j.data || '';\n  if (!String(raw).trim()) continue;\n\n  const cleaned  = htmlToText(stripSgml(String(raw)));\n  const trimmed  = stripBoilerplate(cleaned);\n  const { sections, items_found } = extractItems(trimmed);\n\n  let core = sections\n    .filter(s => KEEP_ITEMS.has(s.item))\n    .map(s => s.chunk)\n    .join('\\n\\n')\n    .trim();\n  if (!core) core = trimmed;\n\n  out.push({ json: {\n    ...meta,\n    items_found,\n    clean_core: core.slice(0, 12000),\n    clean_full: trimmed.slice(0, 4000),\n  }});\n}\nreturn out;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        820,
+        220
+      ],
+      "id": "f67f6867-d5e1-4ae6-90d9-75726fb5c4a4",
+      "name": "Clean & Extract"
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        1040,
+        220
+      ],
+      "id": "11985afc-431b-4eba-80a7-5d4676771238",
+      "name": "Loop Over Items"
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "gpt-4o",
+          "mode": "list",
+          "cachedResultName": "GPT-4O"
+        },
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are a senior SEC 8-K analyst. Analyse the filing text below in two steps.\n\nSTEP 1 — KEEP ONLY NEW MATERIAL FACTS\n• Go item-by-item. Keep sentences that introduce NEW specifics: dollar amounts, dates, maturity/effective periods, counterparties, contract awards/IDIQs, guidance changes, regulatory approvals/clearances, covenant terms, pricing/fees, ratings changes, litigation outcomes or settlements.\n• Keep \"as previously disclosed\" text ONLY when it adds a new number, date, term, or party.\n• Discard: safe-harbor language, exhibit lists, signature blocks, pure cross-references, text that only repeats prior disclosures without new specifics.\n• Do NOT invent any numbers, parties, or facts. When uncertain, leave the sentence out.\n\nSTEP 2 — ASSIGN STANCE (from kept text only)\nLabels: bullish | neutral | bearish | mixed | extremely_bullish\n\nBULLISH: explicit favorable $ amounts or improved terms; contract wins; guidance raised; regulatory approval enabling near-term revenue; liquidity improvements without equity dilution; pricing/margin improvement.\nBEARISH: equity dilution (ATM / PIPE / registered direct); toxic converts or reset provisions; high-interest debt; guidance lowered; delisting / bankruptcy risk; restatements; covenant breaches.\nEXTREMELY_BULLISH: only when the positive is clear, near-term, high-magnitude, high-confidence, and zero dilution signals exist.\nMIXED: meaningful positives AND negatives in the same filing.\nNEUTRAL: routine admin updates, no material financial impact.\n\nOUTPUT — return STRICT JSON and nothing else (no prose, no markdown fences):\n{\n  \"fresh_text\":   \"<new material content extracted, max 3000 chars>\",\n  \"is_fresh\":     true,\n  \"stance\":       \"bullish\" | \"neutral\" | \"bearish\" | \"mixed\" | \"extremely_bullish\",\n  \"confidence\":   <integer 0–100>,\n  \"catalyst\":     \"<primary catalyst in ≤10 words>\",\n  \"why\":          \"<one sentence, max 300 chars>\",\n  \"items_fresh\":  [\"1.01\", \"8.01\"],\n  \"signals\":      [\"<signal 1>\", \"<signal 2>\"]\n}\n\nCONSTRAINTS\n• Only use information present in the filing. No external knowledge.\n• items_fresh: bare numbers only — \"1.01\" not \"Item 1.01\".\n• signals: max 5 short factual phrases.\n• confidence: reflect actual text certainty, not aspirational.\n• If the input appears to be an EDGAR index/HTML shell with no filing body, return:\n  {\"fresh_text\":\"\",\"is_fresh\":false,\"stance\":\"neutral\",\"confidence\":0,\"catalyst\":\"\",\"why\":\"No filing body found\",\"items_fresh\":[],\"signals\":[]}"
+            },
+            {
+              "role": "user",
+              "content": "=FILING:\n{{ $json.clean_core || $json.clean_full }}"
+            }
+          ]
+        },
+        "jsonOutput": true,
+        "options": {
+          "temperature": 0.1,
+          "maxTokens": 1200
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.8,
+      "position": [
+        1260,
+        100
+      ],
+      "id": "9011b10a-ebb2-46ee-849c-b7bf501478a9",
+      "name": "Analyse with LLM"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ─── MERGE AI RESPONSE + FILING METADATA ───────────────────────────────────\n// Safely parses the GPT JSON output and merges with filing metadata recovered\n// via pairedItem from Clean & Extract.\n\nconst out = [];\n\nfor (const it of $input.all()) {\n  const j = it.json || {};\n\n  // ── Parse AI output ──\n  let ai = {};\n  try {\n    if (j.fresh_text !== undefined) {\n      ai = j;                                                   // jsonOutput:true already parsed\n    } else if (j.message?.content && typeof j.message.content === 'object') {\n      ai = j.message.content;\n    } else if (j.message?.content && typeof j.message.content === 'string') {\n      ai = JSON.parse(j.message.content.replace(/```json|```/g, '').trim());\n    } else if (Array.isArray(j.content)) {\n      const tb = j.content.find(b => b.type === 'text');\n      if (tb) ai = JSON.parse(tb.text.replace(/```json|```/g, '').trim());\n    } else if (typeof j.content === 'string') {\n      ai = JSON.parse(j.content.replace(/```json|```/g, '').trim());\n    }\n  } catch(e) {\n    ai = { is_fresh: false, stance: 'parse_error', confidence: 0,\n           why: String(e), catalyst: '', signals: [], items_fresh: [] };\n  }\n\n  // ── Recover metadata from paired upstream node ──\n  let meta = {};\n  try { meta = $('Clean & Extract').item.json || {}; } catch(e) {}\n\n  const company = String(meta.company || j.company || '')\n    .replace(/^\\s*8-\\s*K\\s*-\\s*/i, '')\n    .replace(/\\s*\\(\\d{10}\\)\\s*\\(Filer\\)\\s*$/, '')\n    .trim() || 'Unknown';\n\n  out.push({ json: {\n    company,\n    accession:   meta.accession   || j.accession   || '',\n    urlDashed:   meta.urlDashed   || j.urlDashed   || '',\n    urlUndashed: meta.urlUndashed || j.urlUndashed || '',\n    urlIndex:    meta.urlIndex    || j.urlIndex    || '',\n    items_found: meta.items_found || j.items_found || [],\n    is_fresh:    ai.is_fresh   ?? false,\n    stance:      String(ai.stance || 'neutral').toLowerCase().trim(),\n    confidence:  ai.confidence ?? 0,\n    catalyst:    String(ai.catalyst || '').trim(),\n    why:         String(ai.why     || '').trim(),\n    signals:     ai.signals    || [],\n    items_fresh: (ai.items_fresh || []).map(x => String(x).replace(/^item\\s*/i, '').trim()),\n    fresh_text:  ai.fresh_text || '',\n  }});\n}\n\nreturn out;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1480,
+        220
+      ],
+      "id": "41bde2aa-81ed-4e95-871b-c1014adca2c5",
+      "name": "Merge AI + Metadata"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ─── GATE: BULLISH ONLY ──────────────────────────────────────────────────────\n// Passes through only filings that are:\n//   • is_fresh = true\n//   • confidence >= 40\n//   • stance is bullish, extremely_bullish, or mixed on a key item (1.01 / 8.01)\n\nconst keep = [];\n\nfor (const it of $input.all()) {\n  const j = it.json || {};\n  if (!j.is_fresh)                continue;\n  if ((j.confidence ?? 0) < 40)  continue;\n\n  const stance = String(j.stance || '').trim().toLowerCase();\n  const items  = (j.items_fresh || []).map(x => String(x).trim());\n\n  const pass =\n    stance === 'bullish' ||\n    stance === 'extremely_bullish' ||\n    (stance === 'mixed' && items.some(x => /^(1\\.01|8\\.01)$/.test(x)));\n\n  if (pass) keep.push(it);\n}\n\nreturn keep;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1700,
+        220
+      ],
+      "id": "e6d6e58c-b1bb-448e-a142-8815ea7622e8",
+      "name": "Gate: Bullish Only"
+    },
+    {
+      "parameters": {
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "text": "={{ \n  (String($json.stance||'').toUpperCase() === 'EXTREMELY_BULLISH' ? '🚀' : '✅') + ' '\n  + String($json.stance || '').toUpperCase().replace(/_/g, ' ')\n  + '\\n\\n🏢 ' + String($json.company || 'Unknown')\n  + '\\n🎯 ' + String($json.catalyst || '').slice(0, 80)\n  + '\\n📋 Items: ' + ($json.items_fresh || []).join(', ')\n  + '\\n📊 Confidence: ' + ($json.confidence ?? '?') + '%'\n  + '\\n\\n💡 ' + String($json.why || '').slice(0, 300)\n  + (($json.signals||[]).length\n      ? '\\n\\n🔍 Signals:\\n' + ($json.signals||[]).slice(0,5).map(s => '• ' + s).join('\\n')\n      : '')\n  + '\\n\\n🔗 ' + String($json.urlDashed || $json.urlUndashed || $json.urlIndex || '')\n}}",
+        "additionalFields": {}
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1920,
+        220
+      ],
+      "id": "aacb9caf-a9c9-4899-a7e4-e427d110dc49",
+      "name": "Send Telegram Alert",
+      "webhookId": "e1977e70-22a4-4fa3-a186-0371bb46c65f"
+    },
+    {
+      "parameters": {
+        "amount": 1.1
+      },
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        2140,
+        220
+      ],
+      "id": "2f2751a1-a498-4982-a32a-6266c3023a47",
+      "name": "Rate Limit Wait",
+      "webhookId": "7b743209-6b07-48a8-b0f6-65b49cee6022"
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Fetch SEC Feed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch SEC Feed": {
+      "main": [
+        [
+          {
+            "node": "Parse XML",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse XML": {
+      "main": [
+        [
+          {
+            "node": "Split Entries",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Entries": {
+      "main": [
+        [
+          {
+            "node": "Normalize Fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Fields": {
+      "main": [
+        [
+          {
+            "node": "Filter & Deduplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter & Deduplicate": {
+      "main": [
+        [
+          {
+            "node": "Store Metadata",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Store Metadata": {
+      "main": [
+        [
+          {
+            "node": "Fetch Filing (dashed)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Filing (dashed)": {
+      "main": [
+        [
+          {
+            "node": "Attach Metadata (dashed)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Fetch Filing (undashed)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attach Metadata (dashed)": {
+      "main": [
+        [
+          {
+            "node": "Merge Fetch Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Filing (undashed)": {
+      "main": [
+        [
+          {
+            "node": "Attach Metadata (undashed)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attach Metadata (undashed)": {
+      "main": [
+        [
+          {
+            "node": "Merge Fetch Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge Fetch Results": {
+      "main": [
+        [
+          {
+            "node": "Clean & Extract",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clean & Extract": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop Over Items": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Analyse with LLM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Analyse with LLM": {
+      "main": [
+        [
+          {
+            "node": "Merge AI + Metadata",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge AI + Metadata": {
+      "main": [
+        [
+          {
+            "node": "Gate: Bullish Only",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gate: Bullish Only": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Telegram Alert": {
+      "main": [
+        [
+          {
+            "node": "Rate Limit Wait",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rate Limit Wait": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "meta": {
+    "instanceId": "9ed42ed9dbcaacad262825140d42816950b8f707adc28d652b9069a4338391f9"
+  }
+}
